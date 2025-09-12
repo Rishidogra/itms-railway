@@ -9,8 +9,9 @@ const char* password = "kanishakm7526";
 // Flask server endpoints
 String serverName = "http://10.12.249.123:5001/upload";
 String logServer  = "http://10.12.249.123:5001/log";
+String cmdServer  = "http://10.12.249.123:5001/cmd";
 
-// CAMERA_MODEL_AI_THINKER pin definitions (EXACTLY like default example)
+// CAMERA_MODEL_AI_THINKER pin definitions
 #define PWDN_GPIO_NUM     32
 #define RESET_GPIO_NUM    -1
 #define XCLK_GPIO_NUM      0
@@ -29,6 +30,9 @@ String logServer  = "http://10.12.249.123:5001/log";
 #define HREF_GPIO_NUM     23
 #define PCLK_GPIO_NUM     22
 
+// LED flash pin (common on AI-Thinker boards)
+#define LED_FLASH_GPIO 4
+
 void sendLog(String msg) {
   Serial.println(msg);
   if (WiFi.status() == WL_CONNECTED) {
@@ -41,12 +45,16 @@ void sendLog(String msg) {
   }
 }
 
+int cmdPollCounter = 0;
+
 void setup() {
   Serial.begin(115200);
   Serial.setDebugOutput(true);
   Serial.println();
 
-  // Camera configuration (COPIED from working example pattern)
+  pinMode(LED_FLASH_GPIO, OUTPUT);
+  digitalWrite(LED_FLASH_GPIO, LOW);
+
   camera_config_t config;
   config.ledc_channel = LEDC_CHANNEL_0;
   config.ledc_timer = LEDC_TIMER_0;
@@ -69,7 +77,6 @@ void setup() {
   config.xclk_freq_hz = 20000000;
   config.pixel_format = PIXFORMAT_JPEG;
 
-  // Frame size and quality settings (like default example)
   if(psramFound()){
     config.frame_size = FRAMESIZE_UXGA;
     config.jpeg_quality = 10;
@@ -80,7 +87,6 @@ void setup() {
     config.fb_count = 1;
   }
 
-  // Camera init (EXACTLY like default example)
   esp_err_t err = esp_camera_init(&config);
   if (err != ESP_OK) {
     Serial.printf("Camera init failed with error 0x%x", err);
@@ -88,20 +94,14 @@ void setup() {
     return;
   }
 
-  // Get sensor and apply settings (like default example)
   sensor_t * s = esp_camera_sensor_get();
   if (s->id.PID == OV3660_PID) {
-    s->set_vflip(s, 1); // flip it back
-    s->set_brightness(s, 1); // up the brightness just a bit
-    s->set_saturation(s, -2); // lower the saturation
+    s->set_vflip(s, 1);
+    s->set_brightness(s, 1);
+    s->set_saturation(s, -2);
   }
-  
-  // Set lower frame size for streaming stability
   s->set_framesize(s, FRAMESIZE_QVGA);
 
-  sendLog("✅ Camera initialized successfully!");
-
-  // Connect to WiFi
   WiFi.begin(ssid, password);
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
@@ -110,14 +110,13 @@ void setup() {
   Serial.println("");
   Serial.println("WiFi connected");
   sendLog("✅ WiFi connected");
-  
+
   Serial.print("Camera Ready! Go to: http://");
   Serial.print(WiFi.localIP());
   sendLog("Camera ready for streaming");
 }
 
 void loop() {
-  // Only capture if WiFi is connected
   if (WiFi.status() != WL_CONNECTED) {
     sendLog("WiFi disconnected, reconnecting...");
     WiFi.reconnect();
@@ -125,7 +124,21 @@ void loop() {
     return;
   }
 
-  // Capture frame
+  // Poll command endpoint every 5 frames (lightweight) to control LED
+  cmdPollCounter++;
+  if ((cmdPollCounter % 5) == 0) {
+    HTTPClient httpCmd;
+    httpCmd.begin(cmdServer);
+    int httpCode = httpCmd.GET();
+    if (httpCode == 200) {
+      String payload = httpCmd.getString();
+      payload.trim();
+      if (payload == "1") digitalWrite(LED_FLASH_GPIO, HIGH);
+      else digitalWrite(LED_FLASH_GPIO, LOW);
+    }
+    httpCmd.end();
+  }
+
   camera_fb_t * fb = esp_camera_fb_get();
   if (!fb) {
     Serial.println("Camera capture failed");
@@ -134,13 +147,12 @@ void loop() {
     return;
   }
 
-  // Send to Flask server
   HTTPClient http;
   http.begin(serverName);
   http.addHeader("Content-Type", "image/jpeg");
-  
+
   int httpResponseCode = http.POST(fb->buf, fb->len);
-  
+
   if (httpResponseCode > 0) {
     Serial.printf("✅ Frame sent successfully: %d\n", httpResponseCode);
     sendLog("✅ Frame sent: " + String(httpResponseCode) + " (size: " + String(fb->len) + " bytes)");
@@ -148,10 +160,10 @@ void loop() {
     Serial.printf("❌ HTTP POST failed: %d\n", httpResponseCode);
     sendLog("❌ Send failed: " + String(httpResponseCode));
   }
-  
+
   http.end();
   esp_camera_fb_return(fb);
-  
-  // Reasonable delay for streaming
-  delay(1000); // 1 FPS
+
+  // Keep original 1 FPS pacing to avoid frame drops — keep this or increase delay as needed
+  delay(1000);
 }
